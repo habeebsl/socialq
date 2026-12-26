@@ -174,6 +174,13 @@ socialq public-reply --text "Sent!" "Check your DMs"  # on, rotating wordings
 socialq public-reply --off
 ```
 
+**Not usable yet (2026-12-26).** Instagram withholds every comment from the Meta
+app: an empty list, with no error, although `comments_count` is right.
+Publishing the app is the first thing to try and Meta blocks that on business
+verification. `socialq doctor` says when comments become readable. Until then
+leave `comment_dm` off posts. The Railway job is stopped;
+`./scripts/deploy_railway.sh` starts it again.
+
 ## A/B tests
 
 ```python

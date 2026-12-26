@@ -505,14 +505,22 @@ def cmd_doctor(args) -> int:
         for row in waiting:
             try:
                 account = repo.load_account(conn, row["account_id"])
-                registry(account).comments(row["provider_post_id"])
-                print(f"  {row['handle']}: can read comments")
+                visible = registry(account).comments_visible()
+                if visible is False:
+                    raise RuntimeError(
+                        "Instagram has comments but returns none of them: the "
+                        "Meta app lacks access, so no comment DMs can be sent")
+                print(f"  {row['handle']}: " + (
+                    "can read comments" if visible
+                    else "comments UNPROVEN, no recent post has any"))
             except Exception as exc:  # noqa: BLE001
                 print(f"  {row['handle']}: CANNOT READ COMMENTS {exc}")
                 if in_use:
                     problems.append(f"{row['handle']} comment replies")
-                continue
+                else:
+                    print("    (no post uses comment_dm, so not a failure)")
             try:
+                account = repo.load_account(conn, row["account_id"])
                 registry(account).insights(row["provider_post_id"])
                 print(f"  {row['handle']}: can read insights")
             except Exception as exc:  # noqa: BLE001

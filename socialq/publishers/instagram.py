@@ -373,6 +373,22 @@ class InstagramGraph:
             params["after"] = after
         return found
 
+    def comments_visible(self) -> bool | None:
+        """Whether Instagram actually hands over comments it says exist.
+
+        An app without enough access gets an empty list and no error, so a
+        successful read proves nothing: on 2026-12-26 all 157 comments on an
+        account were withheld this way. None means there was nothing to judge
+        by. A few posts are tried, since one comment alone may be hidden.
+        """
+        body = self._call("GET", f"{self.ig_user_id}/media",
+                          fields="id,comments_count", limit=50)
+        commented = [item["id"] for item in body.get("data", [])
+                     if item.get("comments_count")]
+        if not commented:
+            return None
+        return any(self.comments(media_id) for media_id in commented[:5])
+
     def private_reply(self, comment_id: str, text: str) -> str | None:
         """DM the author of a comment. Instagram allows one per comment, within
         7 days of it. Returns the message id."""

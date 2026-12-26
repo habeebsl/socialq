@@ -258,3 +258,17 @@ def test_find_recent_pushes_since_to_the_server_and_filters_the_rest():
 def test_publishing_limit_reads_the_quota_off_the_account():
     rec = Recorder([{"data": [{"quota_usage": 7, "config": {"quota_total": 50}}]}])
     assert publisher(rec).publishing_limit() == (7, 50)
+
+
+@pytest.mark.parametrize("counts, comments, expected", [
+    ([0, 0], [], None),                     # nothing to judge by
+    ([0, 2], [[]], False),                  # withheld: empty, and no error
+    ([1, 2], [[], [{"id": "C"}]], True),    # one hidden comment is not all
+])
+def test_withheld_comments_are_told_apart_from_none(counts, comments, expected):
+    rec = Recorder([
+        {"data": [{"id": f"M{i}", "comments_count": n}
+                  for i, n in enumerate(counts)]},
+        *({"data": found} for found in comments),
+    ])
+    assert publisher(rec).comments_visible() is expected
