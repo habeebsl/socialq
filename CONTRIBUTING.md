@@ -29,6 +29,7 @@ interchangeable:
 ```
 socialq worker      # claim due work, publish, record        (§6)
 socialq reconcile   # resolve in_flight, refresh tokens      (§7, §8.3)
+socialq comments    # only the comment-to-DM part of reconcile
 socialq prune       # delete published media from R2         (§9)
 socialq doctor      # check everything a publish needs, without publishing
 socialq status      # what is in the queue right now
@@ -82,6 +83,21 @@ Two things that will bite:
 `modal_app.py` is kept for the day a card is available — Modal is the same
 commands on a different scheduler, at 1-minute granularity and $0 within its
 free credits.
+
+### Railway: comment DMs only
+
+Appwrite's plan runs jobs hourly at most, so Railway runs `socialq comments`
+every ten minutes as a cron job. Publishing stays on Appwrite.
+
+```bash
+./scripts/deploy_railway.sh
+```
+
+It needs `RAILWAY_TOKEN` (a project token) in `.env` and the Railway CLI. The
+service only gets `DATABASE_URL` and `SOCIALQ_SECRET_KEY`. **Anything that
+changes comments, the schema or the Instagram client has to be deployed to both
+Appwrite and Railway.** Railway's Free plan has no cron jobs; its trial and
+Hobby plans do.
 
 ### Releasing to producers
 
@@ -143,7 +159,8 @@ sq.enqueue(..., comment_dm={"keyword": "RULES",
 
 `reconcile` reads comments on Instagram posts for 30 days after publishing,
 then sends each matching person one DM; `worker` retries the ones that failed.
-With `reconcile` running hourly, a DM takes up to about an hour. A re-enqueue updates `comment_dm`; leaving it out turns the DMs off.
+`socialq comments` does only this, every ten minutes on Railway, so a DM takes up
+to about ten minutes; if that stops, the hourly run still sends them. A re-enqueue updates `comment_dm`; leaving it out turns the DMs off.
 
 Instagram only allows the DM within 7 days of the *comment*; the 30 days is how
 long new comments are looked for.
@@ -192,6 +209,7 @@ evidence, not a randomised test.
 | `SOCIALQ_SECRET_KEY` | the encrypted secret store |
 | `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET` | media upload |
 | `R2_PUBLIC_BASE_URL` | media URLs — a custom domain, never `r2.dev` (§9) |
+| `RAILWAY_TOKEN` | deploying `comments` |
 | `APPWRITE_ENDPOINT`, `APPWRITE_PROJECT_ID`, `APPWRITE_API_KEY` | deploying |
 | `<CREDENTIAL>_TOKEN` | seeding the secret store, once |
 

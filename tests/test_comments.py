@@ -408,7 +408,10 @@ def test_the_private_reply_goes_in_the_body_not_the_url():
         "recipient": {"comment_id": "C1"}, "message": {"text": "hello"}}
 
 
-def test_reconcile_sends_what_it_just_read(conn, database_url, monkeypatch):
+@pytest.mark.parametrize("command", ["reconcile", "comments"])
+def test_a_command_sends_what_it_just_read(
+    conn, database_url, monkeypatch, command
+):
     from socialq import cli
 
     published(conn, finished=datetime.now(timezone.utc) - timedelta(hours=1))
@@ -416,7 +419,7 @@ def test_reconcile_sends_what_it_just_read(conn, database_url, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", database_url)
     monkeypatch.setattr(cli, "_store", lambda: object())
     monkeypatch.setattr("socialq.registry.Registry", lambda *a, **k: ig)
-    assert cli.main(["reconcile"]) == 0
+    assert cli.main([command]) == 0
     assert len(ig.sent) == 1
 
 

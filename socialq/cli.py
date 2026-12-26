@@ -110,8 +110,45 @@ def cmd_worker(args) -> int:
     return 1 if (stats.errors or stats.dead) else 0
 
 
-def cmd_reconcile(args) -> int:
+def _answer_comments(conn, registry) -> list[str]:
+    """Read new comments and send the DMs they are owed. Returns errors.
+
+    Sent here as well as in the worker: where jobs run hourly, leaving it to
+    the worker would add up to another hour.
+    """
     from .comments import poll, send
+
+    found, errors = _guarded(
+        conn, "comment polling", lambda: poll(conn, registry))
+    replies, more = _guarded(
+        conn, "comment replies", lambda: send(conn, registry))
+    if found and found.seen:
+        print(f"comments: new={found.seen} to DM={found.matched} "
+              f"across {found.posts} posts")
+    _print_replies(replies)
+    return errors + more
+
+
+def cmd_comments(args) -> int:
+    """Only the comment-to-DM part of reconcile, for running it more often.
+
+    reconcile still does the same work on its own schedule. Both running is
+    safe (one DM per person per post is enforced by the database), so if this
+    one stops, DMs get slower rather than stopping.
+    """
+    from .db import connect
+    from .registry import Registry
+
+    with connect() as conn:
+        errors = _answer_comments(conn, Registry(conn, _store()))
+    # Always one line, so a quiet run and a missing run look different.
+    print("comments checked")
+    for error in errors:
+        print(f"ERROR {error}", file=sys.stderr)
+    return 1 if errors else 0
+
+
+def cmd_reconcile(args) -> int:
     from .experiments import collect
     from .db import connect
     from .reconcile import Reconciler, refresh_tokens
@@ -135,14 +172,7 @@ def cmd_reconcile(args) -> int:
             conn, lambda row: (registry.for_credential_row(row), store)
         )
         # After the refresh, so a new token is the one used.
-        comments, errors = _guarded(
-            conn, "comment polling", lambda: poll(conn, registry))
-        stats.errors += errors
-        # Sent here as well as in the worker: where jobs run hourly, leaving
-        # it to the worker would add up to another hour.
-        replies, errors = _guarded(
-            conn, "comment replies", lambda: send(conn, registry))
-        stats.errors += errors
+        stats.errors += _answer_comments(conn, registry)
         readings, errors = _guarded(
             conn, "experiment readings", lambda: collect(conn, registry))
         stats.errors += errors
@@ -151,10 +181,6 @@ def cmd_reconcile(args) -> int:
         print(f"checked={stats.checked} recovered={stats.recovered} "
               f"requeued={stats.requeued} released={stats.released} "
               f"dead={stats.dead} refreshed={refreshed}")
-    if comments and comments.seen:
-        print(f"comments: new={comments.seen} to DM={comments.matched} "
-              f"across {comments.posts} posts")
-    _print_replies(replies)
     if readings and readings.read:
         print(f"experiments: {readings.read} variants read")
     for error in stats.errors:
@@ -574,6 +600,7 @@ def cmd_secrets(args) -> int:
 COMMANDS = {
     "worker": cmd_worker,
     "reconcile": cmd_reconcile,
+    "comments": cmd_comments,
     "prune": cmd_prune,
     "migrate": cmd_migrate,
     "status": cmd_status,
@@ -593,6 +620,7 @@ def main(argv=None) -> int:
     worker = sub.add_parser("worker", help="claim due work and publish it")
     worker.add_argument("--batch", type=int, default=10)
     sub.add_parser("reconcile", help="resolve in_flight targets, refresh tokens")
+    sub.add_parser("comments", help="read comments and send the DMs owed")
     prune = sub.add_parser("prune", help="delete published media from R2")
     prune.add_argument("--dry-run", action="store_true")
     sub.add_parser("migrate", help="apply pending migrations")
