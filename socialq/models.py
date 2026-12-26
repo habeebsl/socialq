@@ -54,6 +54,10 @@ class Post:
     hashtags: dict[str, list[str]] = field(default_factory=dict)
     media_ids: list[int] = field(default_factory=list)
     aigc: bool = False
+    # Set together: this post is one variant of an A/B test, and goes out as a
+    # trial reel. See experiments.py.
+    experiment: str | None = None
+    variant: str | None = None
 
 
 @dataclass(frozen=True)

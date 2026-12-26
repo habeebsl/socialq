@@ -17,6 +17,7 @@ https://developers.facebook.com/docs/instagram-platform/content-publishing
 
 from __future__ import annotations
 
+import json
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -54,6 +55,14 @@ _AUTH_ERROR_CODES = {190, 102, 10, 200, 2500}
 _RATE_LIMIT_CODES = {4, 17, 32, 613}
 _TRANSIENT_CODES = {1, 2}
 
+# Comments arrive newest first, 50 at a time, and cannot be filtered by time.
+# The cap bounds one poll; on a post busier than this, each poll still reads
+# the newest thousand.
+_COMMENT_PAGES = 20
+
+_REEL_METRICS = ("reach,views,likes,comments,saved,shares,"
+                 "ig_reels_avg_watch_time")
+
 
 class InstagramGraph:
     """Publishes to one Instagram account.
@@ -83,7 +92,9 @@ class InstagramGraph:
 
     # -- transport ---------------------------------------------------------
 
-    def _call(self, method: str, path: str, **params) -> dict:
+    def _call(
+        self, method: str, path: str, *, body: dict | None = None, **params
+    ) -> dict:
         """One Graph call, with Meta's in-body errors raised as exceptions.
 
         §13: both APIs return errors in a 200 body, so a check on the status
@@ -92,7 +103,8 @@ class InstagramGraph:
         params["access_token"] = self.access_token
         try:
             response = self._client.request(
-                method, f"{self.base_url}/{path.lstrip('/')}", params=params
+                method, f"{self.base_url}/{path.lstrip('/')}", params=params,
+                json=body,
             )
         except httpx.RequestError as exc:
             raise Retryable(f"instagram: {exc}") from exc
@@ -163,6 +175,15 @@ class InstagramGraph:
                 f"instagram: {caption.count('#')} hashtags exceeds {MAX_HASHTAGS}"
             )
 
+    @staticmethod
+    def check_trial(media: list[Media], surface: str) -> None:
+        if (surface != Surface.POST or len(media) != 1
+                or not media[0].mime.startswith("video/")):
+            # Refused, never downgraded: an ordinary post would reach every
+            # follower.
+            raise PublishError("instagram: an experiment variant must be a "
+                               "single video posted as a reel")
+
     # -- publishing --------------------------------------------------------
 
     def publish(self, target: Target, post: Post, media: list[Media]) -> Result:
@@ -171,6 +192,8 @@ class InstagramGraph:
         # the caption is built but deliberately not sent.
         caption = "" if story else text_for(post, "instagram")
         self.check(media, caption, target.surface)
+        if post.experiment:
+            self.check_trial(media, target.surface)
 
         if story:
             container = self._create_container(
@@ -178,7 +201,8 @@ class InstagramGraph:
             )
         elif len(media) == 1:
             container = self._create_container(
-                media[0], caption=caption, aigc=post.aigc
+                media[0], caption=caption, aigc=post.aigc,
+                trial=bool(post.experiment),
             )
         else:
             container = self._create_carousel(media, caption, aigc=post.aigc)
@@ -205,6 +229,7 @@ class InstagramGraph:
         media_type: str | None = None,
         carousel_item: bool = False,
         aigc: bool = False,
+        trial: bool = False,
     ) -> str:
         params: dict[str, object] = {}
         is_video = item.mime.startswith("video/")
@@ -220,6 +245,11 @@ class InstagramGraph:
             else:
                 # A standalone video post is published as a Reel.
                 params["media_type"] = "REELS"
+                if trial:
+                    # Shown to non-followers only. MANUAL: a person decides
+                    # whether followers ever see it.
+                    params["trial_params"] = json.dumps(
+                        {"graduation_strategy": "MANUAL"})
         else:
             params["image_url"] = item.url
             if media_type:
@@ -317,6 +347,73 @@ class InstagramGraph:
             )
         return found
 
+    # -- comments ----------------------------------------------------------
+
+    def comments(self, media_id: str) -> list[dict]:
+        """Comments on one post, answers to other comments included.
+
+        Needs instagram_business_manage_comments. `commenter_id` is None when
+        Instagram does not say who wrote it.
+        """
+        fields = "id,text,timestamp,username,from"
+        params: dict[str, object] = {
+            "fields": f"{fields},replies.limit(50){{{fields}}}", "limit": 50,
+        }
+        found = []
+        for _ in range(_COMMENT_PAGES):
+            body = self._call("GET", f"{media_id}/comments", **params)
+            for item in body.get("data", []):
+                found.append(_comment(item))
+                replies = (item.get("replies") or {}).get("data", [])
+                found.extend(_comment(reply) for reply in replies)
+            paging = body.get("paging") or {}
+            after = (paging.get("cursors") or {}).get("after")
+            if not (after and paging.get("next")):
+                break
+            params["after"] = after
+        return found
+
+    def private_reply(self, comment_id: str, text: str) -> str | None:
+        """DM the author of a comment. Instagram allows one per comment, within
+        7 days of it. Returns the message id."""
+        body = self._call(
+            "POST", f"{self.ig_user_id}/messages",
+            body={"recipient": {"comment_id": comment_id},
+                  "message": {"text": text}},
+        )
+        return body.get("message_id")
+
+    # -- insights ----------------------------------------------------------
+
+    def insights(self, media_id: str) -> dict[str, float]:
+        """Current numbers for one reel. Needs instagram_business_manage_insights.
+
+        A metric with no data yet is absent, not zero.
+        """
+        metrics = self._insights(media_id, _REEL_METRICS)
+        try:
+            metrics.update(self._insights(media_id, "reels_skip_rate"))
+        except (AuthError, RateLimitedError):
+            raise
+        except PublishError:
+            # Marked "in development" by Meta, and one refused metric fails the
+            # whole request. The comparison does not depend on it.
+            pass
+        return metrics
+
+    def _insights(self, media_id: str, names: str) -> dict[str, float]:
+        body = self._call("GET", f"{media_id}/insights", metric=names)
+        found = {}
+        for item in body.get("data", []):
+            value = (item.get("total_value") or {}).get("value")
+            if value is None and item.get("values"):
+                value = item["values"][-1].get("value")
+            if isinstance(value, (int, float)):
+                found[item["name"]] = value
+        return found
+
+    # -- token and quota ---------------------------------------------------
+
     def refresh_token(self) -> tuple[str, datetime]:
         """Exchange the current long-lived token for a fresh 60 days.
 
@@ -370,6 +467,17 @@ class InstagramGraph:
             # permalink must not turn a successful publish into a failure.
             return None
         return body.get("permalink")
+
+
+def _comment(item: dict) -> dict:
+    author = item.get("from") or {}
+    return {
+        "id": str(item["id"]),
+        "text": item.get("text") or "",
+        "created_at": _parse_timestamp(item.get("timestamp")),
+        "commenter_id": str(author["id"]) if author.get("id") else None,
+        "username": author.get("username") or item.get("username"),
+    }
 
 
 def _parse_timestamp(value: str | None) -> datetime | None:

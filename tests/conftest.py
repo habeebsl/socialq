@@ -26,7 +26,8 @@ def _admin_url() -> str:
 def database_url() -> str:
     """A migrated, throwaway database for the whole session."""
     admin = _admin_url()
-    name = "socialq_test"
+    # Dropped and recreated below, so runs at the same time need their own.
+    name = os.environ.get("TEST_DATABASE_NAME", "socialq_test")
     with psycopg.connect(admin, autocommit=True) as conn:
         conn.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
         conn.execute(f'CREATE DATABASE "{name}"')

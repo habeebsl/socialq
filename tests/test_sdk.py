@@ -430,3 +430,67 @@ def test_upload_is_idempotent_through_the_client(conn, client, video):
 
     assert first == second
     assert len(client.store.client.puts) == 1
+
+
+# -- comment-to-DM and experiments ---------------------------------------
+
+DM = {"keyword": "RULES", "message": "Your scan: {link}", "link": "https://x.dev"}
+
+
+def comment_dm(conn, post_id):
+    return conn.execute("SELECT comment_dm FROM posts WHERE id = %s",
+                        (post_id,)).fetchone()["comment_dm"]
+
+
+def test_comment_dm_is_stored_and_follows_a_re_enqueue(
+    conn, client, video, accounts
+):
+    first = enqueue(client, video, comment_dm=DM)
+    assert comment_dm(conn, first.post_id) == DM
+    conn.commit()
+    again = enqueue(client, video, comment_dm={**DM, "link": "https://y.dev"})
+    assert (again.post_id, again.created) == (first.post_id, False)
+    assert comment_dm(conn, first.post_id)["link"] == "https://y.dev"
+    conn.commit()
+    enqueue(client, video)
+    assert comment_dm(conn, first.post_id) is None
+
+
+def test_comment_dm_is_accepted_alongside_tiktok(conn, client, video, accounts):
+    result = enqueue(client, video, comment_dm=DM,
+                     surface={"instagram": "post", "tiktok": "post"})
+    assert len(result.targets) == 2
+
+
+def test_a_bad_comment_dm_is_refused_before_anything_is_written(
+    conn, client, video, accounts
+):
+    with pytest.raises(ValidationError, match="comment_dm"):
+        enqueue(client, video, comment_dm={**DM, "keyword": "rules"})
+    assert conn.execute("SELECT count(*) AS n FROM posts").fetchone()["n"] == 0
+
+
+def test_two_variants_enqueue_and_a_repeated_one_is_refused(
+    conn, client, video, accounts
+):
+    enqueue(client, video, external_id="a", experiment="hook", variant="a")
+    enqueue(client, video, external_id="b", experiment="hook", variant="b")
+    with pytest.raises(ValidationError, match="already has a variant"):
+        enqueue(client, video, external_id="c", experiment="hook", variant="b")
+
+
+@pytest.mark.parametrize("kw", [
+    {"variant": None}, {"experiment": None}, {"variant": " "},
+    {"surface": {"instagram": "post", "tiktok": "post"}},
+    {"surface": {"instagram": "story"}},
+])
+def test_a_variant_that_would_not_be_a_trial_reel_is_refused(
+    client, video, accounts, kw
+):
+    with pytest.raises(ValidationError, match="experiment"):
+        enqueue(client, video, **{"experiment": "hook", "variant": "a", **kw})
+
+
+def test_an_image_cannot_be_a_variant(client, video, jpeg, accounts):
+    with pytest.raises(Exception, match="single video"):
+        enqueue(client, video, media=[jpeg.name], experiment="hook", variant="a")

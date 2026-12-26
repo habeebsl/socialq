@@ -21,6 +21,8 @@ import argparse
 import logging
 import sys
 
+from .experiments import GOALS
+
 
 def _setup(verbose: bool = False) -> None:
     logging.basicConfig(
@@ -59,26 +61,53 @@ def _store():
     return EnvSecretStore()
 
 
+def _guarded(conn, name: str, step):
+    """Run a follow-on step without letting it break the job it rides on.
+
+    Returns (stats, errors). Publishing and reconciling have already happened
+    by the time these run, and must not be reported lost because of them.
+    """
+    try:
+        stats = step()
+    except Exception as exc:  # noqa: BLE001 -- see above
+        logging.getLogger("socialq").exception("%s failed", name)
+        conn.rollback()
+        return None, [f"{name}: {exc}"]
+    return stats, stats.errors
+
+
 def cmd_worker(args) -> int:
+    from .comments import send
     from .db import connect
     from .notify import Notifier
     from .registry import Registry
     from .worker import Worker
 
     with connect() as conn:
-        stats = Worker(conn, Registry(conn, _store()), batch=args.batch,
+        registry = Registry(conn, _store())
+        stats = Worker(conn, registry, batch=args.batch,
                        notifier=Notifier.from_env()).run_once()
+        replies, errors = _guarded(
+            conn, "comment replies", lambda: send(conn, registry))
+        stats.errors += errors
 
     if stats.claimed or stats.notified:
         print(f"claimed={stats.claimed} published={stats.published} "
               f"retried={stats.retried} waiting={stats.waiting} dead={stats.dead} "
               f"notified={stats.notified}")
+    if replies and (replies.sent or replies.retried or replies.waiting
+                    or replies.failed or replies.expired):
+        print(f"comment DMs: sent={replies.sent} retried={replies.retried} "
+              f"waiting={replies.waiting} failed={replies.failed} "
+              f"expired={replies.expired}")
     for error in stats.errors:
         print(f"ERROR {error}", file=sys.stderr)
     return 1 if (stats.errors or stats.dead) else 0
 
 
 def cmd_reconcile(args) -> int:
+    from .comments import poll
+    from .experiments import collect
     from .db import connect
     from .reconcile import Reconciler, refresh_tokens
     from .registry import Registry
@@ -100,17 +129,30 @@ def cmd_reconcile(args) -> int:
         refreshed = refresh_tokens(
             conn, lambda row: (registry.for_credential_row(row), store)
         )
+        # After the refresh, so a new token is the one used.
+        comments, errors = _guarded(
+            conn, "comment polling", lambda: poll(conn, registry))
+        stats.errors += errors
+        readings, errors = _guarded(
+            conn, "experiment readings", lambda: collect(conn, registry))
+        stats.errors += errors
 
     if stats.checked or stats.released or refreshed:
         print(f"checked={stats.checked} recovered={stats.recovered} "
               f"requeued={stats.requeued} released={stats.released} "
               f"dead={stats.dead} refreshed={refreshed}")
+    if comments and comments.seen:
+        print(f"comments: new={comments.seen} to DM={comments.matched} "
+              f"across {comments.posts} posts")
+    if readings and readings.read:
+        print(f"experiments: {readings.read} variants read")
     for error in stats.errors:
         print(f"ERROR {error}", file=sys.stderr)
     return 1 if stats.errors else 0
 
 
 def cmd_prune(args) -> int:
+    from .comments import prune_comments
     from .config import R2Config
     from .db import connect
     from .media import MediaStore
@@ -120,6 +162,8 @@ def cmd_prune(args) -> int:
     with connect() as conn:
         stats = prune(conn, store, dry_run=args.dry_run)
         remaining = usage(conn)
+        if not args.dry_run:
+            prune_comments(conn)
 
     print(f"pruned={stats.pruned} (orphans={stats.orphans}) "
           f"freed={stats.bytes_freed / 1e9:.2f}GB "
@@ -187,6 +231,44 @@ def cmd_status(args) -> int:
         ).fetchall()
         for row in dead:
             print(f"  DEAD target {row['id']}: {(row['last_error'] or '')[:80]}")
+
+        replies = conn.execute(
+            "SELECT state, count(*) AS n FROM comment_replies"
+            " GROUP BY state ORDER BY state"
+        ).fetchall()
+        if replies:
+            print("comments:", ", ".join(f"{r['state']}={r['n']}" for r in replies))
+        for row in conn.execute(
+            "SELECT id, last_error FROM comment_replies"
+            " WHERE state = 'failed' ORDER BY id DESC LIMIT 5"
+        ).fetchall():
+            print(f"  FAILED DM {row['id']}: {(row['last_error'] or '')[:80]}")
+    return 0
+
+
+def cmd_experiment(args) -> int:
+    """Compare the variants of one A/B test, or list the tests there are."""
+    from .db import connect
+    from .experiments import load, report
+
+    with connect() as conn:
+        if not args.name:
+            rows = conn.execute(
+                "SELECT project_id, experiment, count(*) AS n FROM posts"
+                " WHERE experiment IS NOT NULL GROUP BY 1, 2 ORDER BY max(id) DESC"
+            ).fetchall()
+            for row in rows:
+                print(f"{row['project_id']}  {row['experiment']}  "
+                      f"{row['n']} variants")
+            if not rows:
+                print("no experiments yet")
+            return 0
+        variants = load(conn, args.project, args.name)
+    if not variants:
+        print(f"no experiment {args.name!r} in project {args.project}",
+              file=sys.stderr)
+        return 1
+    print(report(variants, args.goal))
     return 0
 
 
@@ -199,6 +281,7 @@ def cmd_doctor(args) -> int:
     """
     from datetime import datetime, timezone
 
+    from . import repo
     from .db import connect
     from .migrate import pending
     from .secrets import MissingSecret
@@ -332,6 +415,44 @@ def cmd_doctor(args) -> int:
         else:
             print("  email: off (no draft accounts)")
 
+        # Comments and insights need permissions that publishing does not, and
+        # a token refresh never adds one. Reading proves them without messaging
+        # anyone.
+        print("comments and insights:")
+        waiting = conn.execute(
+            "SELECT DISTINCT ON (t.account_id) t.account_id, t.provider_post_id,"
+            " a.handle FROM targets t JOIN posts p ON p.id = t.post_id"
+            " JOIN accounts a ON a.id = t.account_id"
+            " WHERE a.publisher = 'instagram_graph' AND a.enabled"
+            " AND t.state = 'published' AND t.surface = 'post'"
+            " ORDER BY t.account_id, t.id DESC"
+        ).fetchall()
+        if not waiting:
+            print("  nothing published on instagram yet, not checked")
+        in_use = conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM posts WHERE comment_dm IS NOT NULL)"
+            " AS yes").fetchone()["yes"]
+        testing = conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM posts WHERE experiment IS NOT NULL)"
+            " AS yes").fetchone()["yes"]
+        for row in waiting:
+            try:
+                account = repo.load_account(conn, row["account_id"])
+                registry(account).comments(row["provider_post_id"])
+                print(f"  {row['handle']}: can read comments")
+            except Exception as exc:  # noqa: BLE001
+                print(f"  {row['handle']}: CANNOT READ COMMENTS {exc}")
+                if in_use:
+                    problems.append(f"{row['handle']} comment replies")
+                continue
+            try:
+                registry(account).insights(row["provider_post_id"])
+                print(f"  {row['handle']}: can read insights")
+            except Exception as exc:  # noqa: BLE001
+                print(f"  {row['handle']}: CANNOT READ INSIGHTS {exc}")
+                if testing:
+                    problems.append(f"{row['handle']} experiment insights")
+
     print("storage:")
     try:
         from .config import R2Config
@@ -416,6 +537,7 @@ COMMANDS = {
     "migrate": cmd_migrate,
     "status": cmd_status,
     "doctor": cmd_doctor,
+    "experiment": cmd_experiment,
     "keygen": cmd_keygen,
     "secrets": cmd_secrets,
 }
@@ -434,6 +556,10 @@ def main(argv=None) -> int:
     sub.add_parser("migrate", help="apply pending migrations")
     sub.add_parser("status", help="what is in the queue")
     sub.add_parser("doctor", help="check everything a publish depends on")
+    experiment = sub.add_parser("experiment", help="compare an A/B test")
+    experiment.add_argument("name", nargs="?", help="omit to list them")
+    experiment.add_argument("--project", default="deploysafe")
+    experiment.add_argument("--goal", choices=GOALS, default="engagement")
     sub.add_parser("keygen", help="generate a SOCIALQ_SECRET_KEY")
     secrets = sub.add_parser("secrets", help="inspect or seed the secret store")
     secrets.add_argument("--push", action="store_true",

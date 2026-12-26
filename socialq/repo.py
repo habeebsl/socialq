@@ -51,7 +51,8 @@ def claim(conn: psycopg.Connection, worker: str, limit: int = 10) -> list[Target
 def load_post(conn: psycopg.Connection, post_id: int) -> Post:
     row = conn.execute(
         "SELECT id, project_id, external_id, pipeline, caption, cta, hashtags,"
-        " media_ids, aigc, scheduled_for FROM posts WHERE id = %s",
+        " media_ids, aigc, scheduled_for, experiment, variant"
+        " FROM posts WHERE id = %s",
         (post_id,),
     ).fetchone()
     if row is None:
@@ -130,6 +131,30 @@ def latest_attempt(conn: psycopg.Connection, target_id: int) -> dict | None:
         "SELECT * FROM attempts WHERE target_id = %s ORDER BY n DESC LIMIT 1",
         (target_id,),
     ).fetchone()
+
+
+def claimed_elsewhere(
+    conn: psycopg.Connection, target: Target, provider_post_ids: list[str]
+) -> set[str]:
+    """Which of these platform posts another target already accounts for."""
+    rows = conn.execute(
+        "SELECT provider_post_id FROM targets WHERE account_id = %s AND id <> %s"
+        " AND provider_post_id = ANY(%s)",
+        (target.account_id, target.id, provider_post_ids),
+    ).fetchall()
+    return {row["provider_post_id"] for row in rows}
+
+
+def unresolved_variants(
+    conn: psycopg.Connection, target: Target, experiment: str
+) -> int:
+    """Other variants of this experiment whose own publish is in doubt."""
+    return conn.execute(
+        "SELECT count(*) AS n FROM targets t JOIN posts p ON p.id = t.post_id"
+        " WHERE t.account_id = %s AND t.id <> %s AND p.experiment = %s"
+        " AND t.state = 'in_flight'",
+        (target.account_id, target.id, experiment),
+    ).fetchone()["n"]
 
 
 def mark_published(

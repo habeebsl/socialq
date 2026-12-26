@@ -33,6 +33,7 @@ from pathlib import Path
 import psycopg
 from psycopg.rows import dict_row
 
+from .comments import check_config
 from .config import R2Config, database_url
 from .media import Media, ensure_media, is_url, media_for_url
 from .models import Post, Surface
@@ -122,6 +123,9 @@ class Client:
         hashtags: dict[str, list[str]] | None = None,
         aigc: bool = False,
         at: str | datetime | None = None,
+        comment_dm: dict[str, str] | None = None,
+        experiment: str | None = None,
+        variant: str | None = None,
     ) -> EnqueueResult:
         """Insert one post and its targets.
 
@@ -139,6 +143,19 @@ class Client:
         Idempotent on (project, pipeline, external_id) -- re-running a batch
         must not double-post. A partial enqueue must be impossible, so all of
         it happens in one transaction.
+
+        `comment_dm` sends a DM to whoever comments a keyword on Instagram:
+
+            {"keyword": "RULES", "message": "Your scan: {link}",
+             "link": "https://..."}
+
+        Other platforms ignore it. It is configuration rather than content, so
+        it is the one thing a re-enqueue updates, including back to None.
+
+        `experiment` and `variant` make this post one side of an A/B test, sent
+        as an Instagram trial reel that followers do not see. Enqueue each
+        variant with the same `experiment` and its own `variant` and
+        `external_id`; compare them with `socialq experiment <name>`.
         """
         cta = cta or {}
         hashtags = hashtags or {}
@@ -146,8 +163,10 @@ class Client:
 
         validate(
             caption=caption, surface=surface, cta=cta, hashtags=hashtags,
-            media=media, aigc=aigc, accounts=accounts,
+            media=media, aigc=aigc, accounts=accounts, comment_dm=comment_dm,
+            experiment=experiment, variant=variant,
         )
+        dm_json = json.dumps(comment_dm) if comment_dm else None
 
         with psycopg.connect(self._url or database_url(), row_factory=dict_row,
                              prepare_threshold=None) as conn:
@@ -164,21 +183,36 @@ class Client:
                         "post %s/%s/%s already enqueued as %s",
                         project, pipeline, external_id, existing["id"],
                     )
+                    conn.execute(
+                        "UPDATE posts SET comment_dm = %s WHERE id = %s",
+                        (dm_json, existing["id"]),
+                    )
                     return self._existing(conn, existing["id"])
 
                 conn.execute(
                     "INSERT INTO projects (id) VALUES (%s) ON CONFLICT DO NOTHING",
                     (project,),
                 )
+                if experiment and conn.execute(
+                    "SELECT 1 FROM posts WHERE project_id = %s"
+                    " AND experiment = %s AND variant = %s",
+                    (project, experiment, variant),
+                ).fetchone():
+                    raise ValidationError(
+                        f"experiment {experiment!r} already has a variant "
+                        f"{variant!r} under another external_id"
+                    )
                 items = [self._media(conn, project, entry) for entry in media]
 
                 post_row = conn.execute(
                     "INSERT INTO posts (project_id, external_id, pipeline, caption,"
-                    " cta, hashtags, media_ids, aigc, scheduled_for)"
-                    " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                    " cta, hashtags, media_ids, aigc, scheduled_for,"
+                    " comment_dm, experiment, variant)"
+                    " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
                     (project, external_id, pipeline, json.dumps(caption),
                      json.dumps(cta), json.dumps(hashtags),
-                     [item.id for item in items], aigc, scheduled_for),
+                     [item.id for item in items], aigc, scheduled_for, dm_json,
+                     experiment, variant),
                 ).fetchone()
                 post_id = post_row["id"]
 
@@ -187,6 +221,7 @@ class Client:
                     pipeline=pipeline, caption=caption, cta=cta,
                     hashtags=hashtags, media_ids=[i.id for i in items],
                     aigc=aigc, scheduled_for=scheduled_for,
+                    experiment=experiment, variant=variant,
                 )
                 target_ids = self._targets(
                     conn, project, post, items, surface, accounts
@@ -291,7 +326,10 @@ class Client:
 # -- validation ----------------------------------------------------------
 
 
-def validate(*, caption, surface, cta, hashtags, media, aigc, accounts) -> None:
+def validate(
+    *, caption, surface, cta, hashtags, media, aigc, accounts, comment_dm=None,
+    experiment=None, variant=None
+) -> None:
     """Shape checks that do not need the database or the media files."""
     if not media:
         raise ValidationError("no media")
@@ -355,6 +393,26 @@ def validate(*, caption, surface, cta, hashtags, media, aigc, accounts) -> None:
         if not str(entry).strip():
             raise ValidationError("empty media path")
 
+    if comment_dm is not None:
+        problem = check_config(comment_dm)
+        if problem:
+            raise ValidationError(f"comment_dm: {problem}")
+
+    if experiment is None and variant is None:
+        return
+    for name, value in (("experiment", experiment), ("variant", variant)):
+        if not isinstance(value, str) or not value.strip():
+            raise ValidationError(
+                "experiment and variant go together, each a non-empty string; "
+                f"{name} is {value!r}"
+            )
+    # Anywhere else the variants would go out as near-identical public posts.
+    if surface != {"instagram": Surface.POST} or len(accounts["instagram"]) != 1:
+        raise ValidationError(
+            "an experiment variant goes to one instagram account as a post, "
+            "and nowhere else"
+        )
+
 
 def check_platform(post: Post, media: list[Media], platform: str, kind: str) -> None:
     """Ask the publisher itself whether it would accept this.
@@ -365,6 +423,8 @@ def check_platform(post: Post, media: list[Media], platform: str, kind: str) -> 
     text = "" if kind == Surface.STORY else text_for(post, platform)
     if platform == "instagram":
         InstagramGraph.check(media, text, kind)
+        if post.experiment:
+            InstagramGraph.check_trial(media, kind)
     elif platform == "tiktok":
         if kind == Surface.STORY:
             raise ValidationError("tiktok has no story surface")

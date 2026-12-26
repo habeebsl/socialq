@@ -15,6 +15,9 @@ a throwaway `socialq_test` database. They use a real Postgres deliberately: the
 claim query is `FOR UPDATE SKIP LOCKED` and no in-memory substitute reproduces
 it.
 
+The suite drops and recreates its database, so runs at the same time each need
+their own: set `TEST_DATABASE_NAME`.
+
 Migrations are numbered `.sql` files in `socialq/migrations/`, applied in order
 by `socialq migrate`. Add, never edit.
 
@@ -29,6 +32,7 @@ socialq reconcile   # resolve in_flight, refresh tokens      (§7, §8.3)
 socialq prune       # delete published media from R2         (§9)
 socialq doctor      # check everything a publish needs, without publishing
 socialq status      # what is in the queue right now
+socialq experiment  # compare an A/B test
 socialq migrate     # apply pending migrations
 ```
 
@@ -60,6 +64,11 @@ appwrite functions create-execution --function-id doctor --async false
 
 Schedules: `worker` every minute, `reconcile` every ten, `prune` daily at
 04:00 UTC, `doctor` manual.
+
+As of 2026-12-26 production does **not** use these: `schedule` is empty and
+Appwrite's `interval` runs `worker` and `reconcile` hourly and `prune` daily.
+The deploy script sets the schedules above, so running it changes how often
+production runs.
 
 Two things that will bite:
 
@@ -122,6 +131,45 @@ are registered **disabled** unless `--enable` is passed: §14 warms new accounts
 by hand for about a week, because an account that suddenly starts posting on a
 schedule is the shape platforms throttle. An established account can go live
 immediately.
+
+## Comment-to-DM
+
+```python
+sq.enqueue(..., comment_dm={"keyword": "RULES",
+                            "message": "Your free scan: {link}",
+                            "link": "https://..."})
+```
+
+`reconcile` reads comments on Instagram posts for 7 days after publishing, and
+`worker` sends each matching person one DM. How soon depends on how often the two
+run: hourly each, as of 2026-12-26, means up to about two hours. A re-enqueue updates `comment_dm`; leaving it out turns the DMs off.
+
+## A/B tests
+
+```python
+for variant, path in {"question": "a.mp4", "shock": "b.mp4"}.items():
+    sq.enqueue(..., external_id=f"rules-{variant}", media=[path],
+               experiment="rules-hook", variant=variant)
+```
+
+Each variant goes out as an Instagram trial reel, which followers do not see.
+`reconcile` reads the numbers daily, and after 72 hours
+`socialq experiment rules-hook` compares them. Share a winner with followers by
+hand in the Instagram app.
+
+Change one thing at a time. Instagram chooses who sees each reel, so this is
+evidence, not a randomised test.
+
+## Releasing 0.3.0
+
+1. Add the scopes listed in `.env.example` to the Meta app and re-authorise the
+   account. A token refresh never adds scopes. Put the new token in `.env` and
+   run `socialq secrets --push`.
+2. In the Instagram app, allow access to messages for connected tools.
+3. `socialq migrate`, **then** deploy, **then** upgrade producers. The order
+   matters: a worker from before 0.3.0 does not know about experiments and
+   would post a variant publicly, to followers.
+4. `socialq doctor` shows whether comments and insights can be read.
 
 ## Environment
 

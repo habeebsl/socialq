@@ -114,7 +114,23 @@ class Reconciler:
 
         expected = text_for(post, account.platform)
         urls = {item.url for item in media}
+        # Two posts can share a caption, and A/B variants usually do. One that
+        # another target already recorded is not this one.
+        taken = repo.claimed_elsewhere(
+            self.conn, target, [item.provider_post_id for item in remote])
+        remote = [r for r in remote if r.provider_post_id not in taken]
         match = find_match(remote, urls, expected, since)
+
+        if post.experiment and (
+            match is None
+            or repo.unresolved_variants(self.conn, target, post.experiment)
+        ):
+            # Either the reel is not listed, and Meta does not say that trial
+            # reels are, or it could be a sibling's. Reposting would put the
+            # same variant out twice and guessing would swap the results, and
+            # both spoil the test. So this variant stops here.
+            self._give_up_on_variant(target, attempt, post, stats)
+            return
 
         if match is not None:
             if attempt:
@@ -154,6 +170,17 @@ class Reconciler:
         self.conn.commit()
         stats.requeued += 1
         log.info("target %s not found on platform; requeued", target.id)
+
+    def _give_up_on_variant(self, target, attempt, post, stats: Stats) -> None:
+        error = (f"variant {post.variant} of {post.experiment} was interrupted "
+                 "while posting; check Instagram before enqueueing it again")
+        if attempt:
+            repo.finish_attempt(
+                self.conn, attempt["id"], {"ok": False, "error": error})
+        repo.mark_dead(self.conn, target, error)
+        self.conn.commit()
+        stats.dead += 1
+        self.alert(f"target {target.id} dead: {error}")
 
     def alert(self, message: str) -> None:
         log.error("ALERT %s", message)
