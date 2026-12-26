@@ -84,7 +84,7 @@ free credits.
 ### Railway: comment DMs only
 
 Appwrite's plan runs jobs hourly at most, so Railway runs `socialq comments`
-every ten minutes as a cron job. Publishing stays on Appwrite.
+every five minutes as a cron job. Publishing stays on Appwrite.
 
 ```bash
 ./scripts/deploy_railway.sh
@@ -162,8 +162,8 @@ Instagram refuses a button, the DM goes out as text with the link.
 
 `reconcile` reads comments on Instagram posts for 30 days after publishing,
 then sends each matching person one DM; `worker` retries the ones that failed.
-`socialq comments` does only this, every ten minutes on Railway, so a DM takes up
-to about ten minutes; if that stops, the hourly run still sends them. A re-enqueue updates `comment_dm`; leaving it out turns the DMs off.
+`socialq comments` does only this, every five minutes on Railway, so a DM takes up
+to about six minutes; if that stops, the hourly run still sends them. A re-enqueue updates `comment_dm`; leaving it out turns the DMs off.
 
 Instagram only allows the DM within 7 days of the *comment*; the 30 days is how
 long new comments are looked for.

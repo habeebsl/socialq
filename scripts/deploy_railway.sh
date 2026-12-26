@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy `socialq comments` to Railway as a cron job, every ten minutes.
+# Deploy `socialq comments` to Railway as a cron job, every five minutes.
 #
 # Only this part runs there. Publishing stays on Appwrite, and so does an
 # hourly pass over comments, so Railway stopping makes DMs slower, not absent.
@@ -49,7 +49,7 @@ for key in DATABASE_URL SOCIALQ_SECRET_KEY; do
 done
 
 scheduled() {
-  railway status --json | grep -q '"cronSchedule": "\*/10 \* \* \* \*"'
+  railway status --json | grep -q '"cronSchedule": "\*/5 \* \* \* \*"'
 }
 
 # "id status reason" of the newest deployment. The reason is "deploy" for an
@@ -95,10 +95,10 @@ for edge in json.load(sys.stdin)["services"]["edges"]:
   read -r BEFORE _ <<< "$(newest)"
   # JSON on stdin; without a terminal the command waits for stdin even when
   # given flags.
-  printf '{"services":{"%s":{"deploy":{"cronSchedule":"*/10 * * * *","restartPolicyType":"NEVER"}}}}' \
+  printf '{"services":{"%s":{"deploy":{"cronSchedule":"*/5 * * * *","restartPolicyType":"NEVER"}}}}' \
     "$SERVICE_ID" |
     railway environment edit --project "$PROJECT" --environment production \
-      --message "comments every ten minutes" --json >/dev/null
+      --message "comments every five minutes" --json >/dev/null
   echo "schedule set"
   settled "$BEFORE" 10 || true   # a new service has nothing to restart
 fi
@@ -113,4 +113,4 @@ settled "$BEFORE" 50 || { echo "deployment $ID did not go live" >&2; exit 1; }
 [ "$REASON" = deploy ] ||
   { echo "Railway is running an OLD image ($ID, $REASON); run this again" >&2; exit 1; }
 scheduled || { echo "deployed, but the schedule is NOT set" >&2; exit 1; }
-echo "deployment $ID is live, running every ten minutes"
+echo "deployment $ID is live, running every five minutes"
