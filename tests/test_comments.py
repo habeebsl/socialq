@@ -399,3 +399,15 @@ def test_the_private_reply_goes_in_the_body_not_the_url():
     assert "hello" not in str(seen[0].url)
     assert json.loads(seen[0].content) == {
         "recipient": {"comment_id": "C1"}, "message": {"text": "hello"}}
+
+
+def test_reconcile_sends_what_it_just_read(conn, database_url, monkeypatch):
+    from socialq import cli
+
+    published(conn, finished=datetime.now(timezone.utc) - timedelta(hours=1))
+    ig = FakeInstagram(comment(at=datetime.now(timezone.utc)))
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    monkeypatch.setattr(cli, "_store", lambda: object())
+    monkeypatch.setattr("socialq.registry.Registry", lambda *a, **k: ig)
+    assert cli.main(["reconcile"]) == 0
+    assert len(ig.sent) == 1

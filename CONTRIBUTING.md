@@ -67,8 +67,8 @@ Schedules: `worker` every minute, `reconcile` every ten, `prune` daily at
 
 As of 2026-12-26 production does **not** use these: `schedule` is empty and
 Appwrite's `interval` runs `worker` and `reconcile` hourly and `prune` daily.
-The deploy script sets the schedules above, so running it changes how often
-production runs.
+The plan refuses cron schedules and any interval under 60 minutes, so
+`deploy_appwrite.sh`, which sets the schedules above, will fail on it.
 
 Two things that will bite:
 
@@ -140,9 +140,9 @@ sq.enqueue(..., comment_dm={"keyword": "RULES",
                             "link": "https://..."})
 ```
 
-`reconcile` reads comments on Instagram posts for 7 days after publishing, and
-`worker` sends each matching person one DM. How soon depends on how often the two
-run: hourly each, as of 2026-12-26, means up to about two hours. A re-enqueue updates `comment_dm`; leaving it out turns the DMs off.
+`reconcile` reads comments on Instagram posts for 7 days after publishing,
+then sends each matching person one DM; `worker` retries the ones that failed.
+With `reconcile` running hourly, a DM takes up to about an hour. A re-enqueue updates `comment_dm`; leaving it out turns the DMs off.
 
 ## A/B tests
 

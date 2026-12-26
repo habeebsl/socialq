@@ -76,6 +76,14 @@ def _guarded(conn, name: str, step):
     return stats, stats.errors
 
 
+def _print_replies(replies) -> None:
+    if replies and (replies.sent or replies.retried or replies.waiting
+                    or replies.failed or replies.expired):
+        print(f"comment DMs: sent={replies.sent} retried={replies.retried} "
+              f"waiting={replies.waiting} failed={replies.failed} "
+              f"expired={replies.expired}")
+
+
 def cmd_worker(args) -> int:
     from .comments import send
     from .db import connect
@@ -95,18 +103,14 @@ def cmd_worker(args) -> int:
         print(f"claimed={stats.claimed} published={stats.published} "
               f"retried={stats.retried} waiting={stats.waiting} dead={stats.dead} "
               f"notified={stats.notified}")
-    if replies and (replies.sent or replies.retried or replies.waiting
-                    or replies.failed or replies.expired):
-        print(f"comment DMs: sent={replies.sent} retried={replies.retried} "
-              f"waiting={replies.waiting} failed={replies.failed} "
-              f"expired={replies.expired}")
+    _print_replies(replies)
     for error in stats.errors:
         print(f"ERROR {error}", file=sys.stderr)
     return 1 if (stats.errors or stats.dead) else 0
 
 
 def cmd_reconcile(args) -> int:
-    from .comments import poll
+    from .comments import poll, send
     from .experiments import collect
     from .db import connect
     from .reconcile import Reconciler, refresh_tokens
@@ -133,6 +137,11 @@ def cmd_reconcile(args) -> int:
         comments, errors = _guarded(
             conn, "comment polling", lambda: poll(conn, registry))
         stats.errors += errors
+        # Sent here as well as in the worker: where jobs run hourly, leaving
+        # it to the worker would add up to another hour.
+        replies, errors = _guarded(
+            conn, "comment replies", lambda: send(conn, registry))
+        stats.errors += errors
         readings, errors = _guarded(
             conn, "experiment readings", lambda: collect(conn, registry))
         stats.errors += errors
@@ -144,6 +153,7 @@ def cmd_reconcile(args) -> int:
     if comments and comments.seen:
         print(f"comments: new={comments.seen} to DM={comments.matched} "
               f"across {comments.posts} posts")
+    _print_replies(replies)
     if readings and readings.read:
         print(f"experiments: {readings.read} variants read")
     for error in stats.errors:
