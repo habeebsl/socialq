@@ -383,6 +383,10 @@ class InstagramGraph:
         )
         return body.get("message_id")
 
+    def public_reply(self, comment_id: str, text: str) -> str | None:
+        """Answer a comment under the post, for everyone to see."""
+        return self._call("POST", f"{comment_id}/replies", message=text).get("id")
+
     # -- insights ----------------------------------------------------------
 
     def insights(self, media_id: str) -> dict[str, float]:

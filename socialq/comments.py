@@ -34,8 +34,9 @@ log = logging.getLogger("socialq.comments")
 # "within 7 days of the creation time of the comment"
 REPLY_WINDOW = timedelta(days=7)
 
-# How long after publishing a post's comments are polled.
-POLL_FOR = timedelta(days=7)
+# How long after publishing a post's comments are polled. Our choice, unlike
+# REPLY_WINDOW: a reel keeps being watched, and promising the DM, for weeks.
+POLL_FOR = timedelta(days=30)
 
 # Longer than the worker's 600s timeout, so a live send is never mistaken for
 # a dead one.
@@ -49,6 +50,9 @@ KEEP_FOR = timedelta(days=90)
 
 # "Message text must be UTF-8 and be a 1000 bytes or less."
 MAX_MESSAGE_BYTES = 1000
+
+# Our own ceiling: a public reply is one short line.
+MAX_PUBLIC_REPLY_CHARS = 300
 
 _KEYWORD = re.compile(r"[A-Z]{2,8}")
 _FIELDS = {"keyword", "message", "link"}
@@ -85,6 +89,18 @@ def check_config(config) -> str | None:
     if size > MAX_MESSAGE_BYTES:
         return (f"message is {size} bytes with the link filled in, "
                 f"limit is {MAX_MESSAGE_BYTES}")
+    return None
+
+
+def check_public_replies(texts: list[str]) -> str | None:
+    """Why these public replies are unusable, or None if they are fine."""
+    if not texts:
+        return "at least one wording is needed"
+    for text in texts:
+        if not text.strip():
+            return "a wording is empty"
+        if len(text) > MAX_PUBLIC_REPLY_CHARS:
+            return f"{text[:30]!r}... is over {MAX_PUBLIC_REPLY_CHARS} characters"
     return None
 
 
@@ -250,6 +266,7 @@ def _is_gone(exc: Exception) -> bool:
 @dataclass
 class SendStats:
     sent: int = 0
+    public: int = 0
     retried: int = 0
     waiting: int = 0
     failed: int = 0
@@ -262,8 +279,9 @@ class SendStats:
 CLAIM_SQL = """
 UPDATE comment_replies r
 SET state = 'in_flight', claimed_at = %(now)s, attempts = r.attempts + 1
-FROM targets t, posts p
-WHERE t.id = r.target_id AND p.id = t.post_id AND r.id = (
+FROM targets t, posts p, projects j
+WHERE t.id = r.target_id AND p.id = t.post_id AND j.id = p.project_id
+  AND r.id = (
   SELECT r2.id
   FROM comment_replies r2
   JOIN targets t2 ON t2.id = r2.target_id
@@ -275,7 +293,8 @@ WHERE t.id = r.target_id AND p.id = t.post_id AND r.id = (
   FOR UPDATE OF r2 SKIP LOCKED
   LIMIT 1
 )
-RETURNING r.id, r.comment_id, r.attempts, t.account_id, p.comment_dm
+RETURNING r.id, r.comment_id, r.attempts, t.account_id, p.comment_dm,
+  j.public_replies
 """
 
 
@@ -337,6 +356,7 @@ def _send_one(conn, resolve, row, stats, max_attempts, now) -> None:
             # An earlier try was delivered and never recorded.
             _mark_sent(conn, row, None)
             stats.sent += 1
+            _reply_publicly(conn, publisher, row, stats)
             return
         # Plain PublishError is Instagram refusing this message. Its subclasses
         # and anything unexpected are worth another try.
@@ -356,6 +376,36 @@ def _send_one(conn, resolve, row, stats, max_attempts, now) -> None:
     else:
         _mark_sent(conn, row, message_id)
         stats.sent += 1
+        _reply_publicly(conn, publisher, row, stats)
+
+
+def _reply_publicly(conn, publisher, row, stats: SendStats) -> None:
+    """Point the commenter at their DMs, where the project wants that.
+
+    Only after the DM is recorded as sent, so it never promises one that is
+    not there. Recorded before posting: a lost reply is a shrug, the same
+    reply twice under someone's comment is not.
+    """
+    texts = row["public_replies"]
+    if not texts:
+        return
+    first = conn.execute(
+        "UPDATE comment_replies SET public_reply_at = now()"
+        " WHERE id = %s AND public_reply_at IS NULL", (row["id"],)
+    ).rowcount
+    conn.commit()
+    if not first:
+        return
+    try:
+        # Rotated, so a thread of them does not read as a bot.
+        publisher.public_reply(row["comment_id"], texts[row["id"] % len(texts)])
+        stats.public += 1
+    except Exception as exc:  # noqa: BLE001 -- the DM is delivered; nothing
+        # here may make it look otherwise.
+        log.warning("reply %s: DM sent, public reply failed: %s", row["id"], exc)
+        conn.execute("UPDATE comment_replies SET last_error = %s WHERE id = %s",
+                     (f"public reply: {exc}"[:2000], row["id"]))
+        conn.commit()
 
 
 def _already_replied(exc: Exception) -> bool:

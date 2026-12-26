@@ -33,6 +33,7 @@ socialq prune       # delete published media from R2         (§9)
 socialq doctor      # check everything a publish needs, without publishing
 socialq status      # what is in the queue right now
 socialq experiment  # compare an A/B test
+socialq public-reply  # the public reply after a comment DM
 socialq migrate     # apply pending migrations
 ```
 
@@ -140,9 +141,21 @@ sq.enqueue(..., comment_dm={"keyword": "RULES",
                             "link": "https://..."})
 ```
 
-`reconcile` reads comments on Instagram posts for 7 days after publishing,
+`reconcile` reads comments on Instagram posts for 30 days after publishing,
 then sends each matching person one DM; `worker` retries the ones that failed.
 With `reconcile` running hourly, a DM takes up to about an hour. A re-enqueue updates `comment_dm`; leaving it out turns the DMs off.
+
+Instagram only allows the DM within 7 days of the *comment*; the 30 days is how
+long new comments are looked for.
+
+After a DM is sent, a project can also answer the comment publicly. One try per
+comment, never retried, and it takes effect without a deploy:
+
+```bash
+socialq public-reply                              # what is set
+socialq public-reply --text "Sent!" "Check your DMs"  # on, rotating wordings
+socialq public-reply --off
+```
 
 ## A/B tests
 

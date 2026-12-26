@@ -41,6 +41,8 @@ class FakeInstagram:
         self.all = list(comments)
         self.errors = list(errors)
         self.sent = []
+        self.public = []
+        self.public_error = None
 
     def __call__(self, account):          # stands in for the registry
         return self
@@ -55,6 +57,11 @@ class FakeInstagram:
                 raise error
         self.sent.append((comment_id, text))
         return f"M-{comment_id}"
+
+    def public_reply(self, comment_id, text):
+        self.public.append((comment_id, text))
+        if self.public_error:
+            raise self.public_error
 
 
 def published(conn, dm=DM, media_id="P1", finished=None, account=None):
@@ -203,7 +210,7 @@ def test_an_unknown_author_is_reported_and_retried_on_the_next_poll(conn):
 
 
 @pytest.mark.parametrize("kwargs", [
-    {"dm": None}, {"finished": NOW - timedelta(days=8)},
+    {"dm": None}, {"finished": NOW - timedelta(days=31)},
 ])
 def test_posts_without_a_keyword_or_too_old_are_not_polled(conn, kwargs):
     published(conn, **kwargs)
@@ -411,3 +418,87 @@ def test_reconcile_sends_what_it_just_read(conn, database_url, monkeypatch):
     monkeypatch.setattr("socialq.registry.Registry", lambda *a, **k: ig)
     assert cli.main(["reconcile"]) == 0
     assert len(ig.sent) == 1
+
+
+def test_a_month_old_post_still_answers_new_comments(conn):
+    published(conn, finished=NOW - timedelta(days=29))
+    ig = FakeInstagram(comment())
+    poll(conn, ig, now=now)
+    assert send(conn, ig, now=now).sent == 1
+
+
+# -- the public reply ----------------------------------------------------
+
+
+def public_replies(conn, *texts):
+    conn.execute("UPDATE projects SET public_replies = %s", (json.dumps(texts),))
+    conn.commit()
+
+
+def test_no_public_reply_unless_the_project_asks_for_one(conn):
+    published(conn)
+    ig = FakeInstagram(comment())
+    poll(conn, ig, now=now)
+    send(conn, ig, now=now)
+    assert (len(ig.sent), ig.public) == (1, [])
+
+
+def test_public_replies_follow_the_dm_and_rotate(conn):
+    published(conn)
+    public_replies(conn, "Sent!", "Check your DMs")
+    ig = FakeInstagram(comment("C1", "U1"), comment("C2", "U2"),
+                       comment("C3", "U3", text="nice"))
+    poll(conn, ig, now=now)
+    assert send(conn, ig, now=now).public == 2
+    assert {c for c, _ in ig.public} == {"C1", "C2"}
+    assert {t for _, t in ig.public} == {"Sent!", "Check your DMs"}
+
+
+def test_no_public_reply_while_the_dm_has_not_gone_out(conn):
+    published(conn)
+    public_replies(conn, "Sent!")
+    ig = FakeInstagram(comment(), errors=[Retryable("timeout")])
+    poll(conn, ig, now=now)
+    send(conn, ig, now=now)
+    assert ig.public == []
+
+
+def test_a_failed_public_reply_is_not_retried_and_leaves_the_dm_sent(conn):
+    published(conn)
+    public_replies(conn, "Sent!")
+    ig = FakeInstagram(comment())
+    ig.public_error = Retryable("timeout")
+    poll(conn, ig, now=now)
+    for hours in (0, 2, 4):
+        stats = send(conn, ig, now=lambda h=hours: NOW + timedelta(hours=h))
+        assert stats.errors == []
+    assert (len(ig.sent), len(ig.public)) == (1, 1)
+    assert rows(conn)["C1"]["state"] == "sent"
+
+
+def test_public_reply_command_sets_shows_and_clears(
+    conn, database_url, monkeypatch, capsys
+):
+    from socialq.cli import main
+
+    seed(conn)
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    assert main(["public-reply", "--text", "Sent!", "Check DMs"]) == 0
+    assert "on" in capsys.readouterr().out
+    assert main(["public-reply", "--text", " "]) == 1
+    assert main(["public-reply", "--off"]) == 0
+    assert "off" in capsys.readouterr().out
+    assert main(["public-reply", "--project", "nope"]) == 1
+
+
+def test_the_public_reply_request():
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        return httpx.Response(200, json={"id": "R1"})
+
+    assert graph(handler).public_reply("C1", "Sent! 📩") == "R1"
+    assert seen[0].method == "POST"
+    assert seen[0].url.path.endswith("/C1/replies")
+    assert seen[0].url.params["message"] == "Sent! 📩"

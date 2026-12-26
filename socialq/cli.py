@@ -79,7 +79,8 @@ def _guarded(conn, name: str, step):
 def _print_replies(replies) -> None:
     if replies and (replies.sent or replies.retried or replies.waiting
                     or replies.failed or replies.expired):
-        print(f"comment DMs: sent={replies.sent} retried={replies.retried} "
+        print(f"comment DMs: sent={replies.sent} "
+              f"public={replies.public} retried={replies.retried} "
               f"waiting={replies.waiting} failed={replies.failed} "
               f"expired={replies.expired}")
 
@@ -253,6 +254,36 @@ def cmd_status(args) -> int:
             " WHERE state = 'failed' ORDER BY id DESC LIMIT 5"
         ).fetchall():
             print(f"  FAILED DM {row['id']}: {(row['last_error'] or '')[:80]}")
+    return 0
+
+
+def cmd_public_reply(args) -> int:
+    """Show, set or turn off the public reply that follows a comment DM."""
+    import json
+
+    from .comments import check_public_replies
+    from .db import connect
+
+    if args.text:
+        problem = check_public_replies(args.text)
+        if problem:
+            print(problem, file=sys.stderr)
+            return 1
+    with connect() as conn:
+        if args.text or args.off:
+            conn.execute(
+                "UPDATE projects SET public_replies = %s WHERE id = %s",
+                (json.dumps(args.text) if args.text else None, args.project),
+            )
+        row = conn.execute("SELECT public_replies FROM projects WHERE id = %s",
+                           (args.project,)).fetchone()
+    if row is None:
+        print(f"no project {args.project!r}", file=sys.stderr)
+        return 1
+    print(f"{args.project}: public replies "
+          f"{'on' if row['public_replies'] else 'off'}")
+    for text in row["public_replies"] or []:
+        print(f"  {text}")
     return 0
 
 
@@ -548,6 +579,7 @@ COMMANDS = {
     "status": cmd_status,
     "doctor": cmd_doctor,
     "experiment": cmd_experiment,
+    "public-reply": cmd_public_reply,
     "keygen": cmd_keygen,
     "secrets": cmd_secrets,
 }
@@ -570,6 +602,13 @@ def main(argv=None) -> int:
     experiment.add_argument("name", nargs="?", help="omit to list them")
     experiment.add_argument("--project", default="deploysafe")
     experiment.add_argument("--goal", choices=GOALS, default="engagement")
+    public = sub.add_parser(
+        "public-reply", help="the public reply that follows a comment DM")
+    public.add_argument("--project", default="deploysafe")
+    change = public.add_mutually_exclusive_group()
+    change.add_argument("--text", nargs="+", metavar="WORDING",
+                        help="turn it on, rotating through these")
+    change.add_argument("--off", action="store_true")
     sub.add_parser("keygen", help="generate a SOCIALQ_SECRET_KEY")
     secrets = sub.add_parser("secrets", help="inspect or seed the secret store")
     secrets.add_argument("--push", action="store_true",
