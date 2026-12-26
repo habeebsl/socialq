@@ -195,9 +195,6 @@ The current token is set to never expire, so nothing refreshes it. Meta can stil
 cancel it, for example after a password change; then rerun that command with a
 new one. `socialq doctor` reports when comments stop being readable.
 
-The Railway job is stopped (2026-12-26) until a real DM has been tested;
-`./scripts/deploy_railway.sh` starts it again.
-
 To stop that job, clear its cron schedule in the Railway dashboard. Removing the
 deployment (`railway down`) is not enough: the next scheduled run brings it back.
 
