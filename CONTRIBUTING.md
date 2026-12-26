@@ -96,8 +96,8 @@ every ten minutes as a cron job. Publishing stays on Appwrite.
 It needs `RAILWAY_TOKEN` (a project token) in `.env` and the Railway CLI. The
 service only gets `DATABASE_URL` and `SOCIALQ_SECRET_KEY`. **Anything that
 changes comments, the schema or the Instagram client has to be deployed to both
-Appwrite and Railway.** Railway's Free plan has no cron jobs; its trial and
-Hobby plans do.
+Appwrite and Railway.** Railway needs the
+Hobby plan for this: its Free plan has no cron jobs.
 
 ### Releasing to producers
 

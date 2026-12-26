@@ -28,13 +28,6 @@ RUN pip install --no-cache-dir .
 ENV PYTHONUNBUFFERED=1
 CMD ["socialq", "comments"]
 DOCKER
-cat > "$BUILD/railway.json" <<'JSON'
-{
-  "build": {"builder": "DOCKERFILE"},
-  "deploy": {"cronSchedule": "*/10 * * * *", "restartPolicyType": "NEVER"}
-}
-JSON
-
 PROJECT=$(railway status --json |
   python -c 'import sys,json; print(json.load(sys.stdin)["id"])')
 WHERE=(--project "$PROJECT" --environment production --service "$SERVICE")
@@ -55,5 +48,25 @@ for key in DATABASE_URL SOCIALQ_SECRET_KEY; do
   echo "set $key"
 done
 
+# Set on the service: a railway.json with these was uploaded and its values
+# ignored, leaving a job that ran once and never again.
+# The change goes in as JSON on stdin; without a terminal the command waits for
+# stdin even when given flags.
+SERVICE_ID=$(railway status --json | python -c '
+import sys, json
+for edge in json.load(sys.stdin)["services"]["edges"]:
+    if edge["node"]["name"] == sys.argv[1]:
+        print(edge["node"]["id"])' "$SERVICE")
+printf '{"services":{"%s":{"deploy":{"cronSchedule":"*/10 * * * *","restartPolicyType":"NEVER"}}}}' \
+  "$SERVICE_ID" |
+  railway environment edit --project "$PROJECT" --environment production \
+    --message "comments every ten minutes" --json >/dev/null
+echo "schedule set"
+
 cd "$BUILD"
-railway up --ci "${WHERE[@]}"
+railway up --ci "${WHERE[@]}" </dev/null
+
+# The schedule is the point of this service, so check it took.
+railway status --json | grep -q '"cronSchedule": "\*/10 \* \* \* \*"' ||
+  { echo "deployed, but the schedule is NOT set" >&2; exit 1; }
+echo "running every ten minutes"
