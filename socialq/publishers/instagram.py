@@ -29,6 +29,11 @@ from ..text import text_for
 from .base import AuthError, PublishError, RateLimitedError, Retryable
 
 API_HOST = "https://graph.instagram.com"
+
+# Comments, DMs and public replies go here instead, with a different token.
+# graph.instagram.com returns every comment as an empty list with no error,
+# even to a token that has instagram_business_manage_comments.
+COMMENTS_HOST = "https://graph.facebook.com"
 API_VERSION = "v25.0"
 
 # "JPEG is the only image format supported. Extended JPEG formats such as MPO
@@ -80,12 +85,13 @@ class InstagramGraph:
         *,
         client: httpx.Client | None = None,
         api_version: str = API_VERSION,
+        host: str = API_HOST,
         poll_interval: float = 3.0,
         poll_timeout: float = 300.0,
     ):
         self.access_token = access_token
         self.ig_user_id = ig_user_id
-        self.base_url = f"{API_HOST}/{api_version}"
+        self.base_url = f"{host}/{api_version}"
         self._client = client or httpx.Client(timeout=60.0)
         self.poll_interval = poll_interval
         self.poll_timeout = poll_timeout
@@ -352,7 +358,7 @@ class InstagramGraph:
     def comments(self, media_id: str) -> list[dict]:
         """Comments on one post, answers to other comments included.
 
-        Needs instagram_business_manage_comments. `commenter_id` is None when
+        Needs COMMENTS_HOST and instagram_manage_comments. `commenter_id` is None when
         Instagram does not say who wrote it.
         """
         fields = "id,text,timestamp,username,from"
@@ -376,7 +382,7 @@ class InstagramGraph:
     def comments_visible(self) -> bool | None:
         """Whether Instagram actually hands over comments it says exist.
 
-        An app without enough access gets an empty list and no error, so a
+        The wrong kind of token gets an empty list and no error, so a
         successful read proves nothing: on 2026-12-26 all 157 comments on an
         account were withheld this way. None means there was nothing to judge
         by. A few posts are tried, since one comment alone may be hidden.
@@ -389,13 +395,21 @@ class InstagramGraph:
             return None
         return any(self.comments(media_id) for media_id in commented[:5])
 
-    def private_reply(self, comment_id: str, text: str) -> str | None:
+    def private_reply(
+        self, comment_id: str, text: str, button: tuple[str, str] | None = None
+    ) -> str | None:
         """DM the author of a comment. Instagram allows one per comment, within
-        7 days of it. Returns the message id."""
+        7 days of it. `button` is (label, url). Returns the message id."""
+        message: dict = {"text": text}
+        if button:
+            title, url = button
+            message = {"attachment": {"type": "template", "payload": {
+                "template_type": "button", "text": text,
+                "buttons": [{"type": "web_url", "url": url, "title": title}]}}}
         body = self._call(
             "POST", f"{self.ig_user_id}/messages",
             body={"recipient": {"comment_id": comment_id},
-                  "message": {"text": text}},
+                  "message": message},
         )
         return body.get("message_id")
 

@@ -97,7 +97,7 @@ def cmd_worker(args) -> int:
         stats = Worker(conn, registry, batch=args.batch,
                        notifier=Notifier.from_env()).run_once()
         replies, errors = _guarded(
-            conn, "comment replies", lambda: send(conn, registry))
+            conn, "comment replies", lambda: send(conn, registry.for_comments))
         stats.errors += errors
 
     if stats.claimed or stats.notified:
@@ -119,9 +119,9 @@ def _answer_comments(conn, registry) -> list[str]:
     from .comments import poll, send
 
     found, errors = _guarded(
-        conn, "comment polling", lambda: poll(conn, registry))
+        conn, "comment polling", lambda: poll(conn, registry.for_comments))
     replies, more = _guarded(
-        conn, "comment replies", lambda: send(conn, registry))
+        conn, "comment replies", lambda: send(conn, registry.for_comments))
     if found and found.seen:
         print(f"comments: new={found.seen} to DM={found.matched} "
               f"across {found.posts} posts")
@@ -409,7 +409,9 @@ def cmd_doctor(args) -> int:
         accounts = conn.execute(
             "SELECT a.id, a.handle, a.platform, a.enabled,"
             " (SELECT count(*) FROM publisher_account_ids m"
-            "  WHERE m.account_id = a.id) AS pairings"
+            "  JOIN publisher_credentials c ON c.id = m.credential_id"
+            "  WHERE m.account_id = a.id AND c.publisher = a.publisher)"
+            " AS pairings"
             " FROM accounts a ORDER BY a.id"
         ).fetchall()
         print(f"accounts ({len(accounts)}):")
@@ -505,11 +507,11 @@ def cmd_doctor(args) -> int:
         for row in waiting:
             try:
                 account = repo.load_account(conn, row["account_id"])
-                visible = registry(account).comments_visible()
+                visible = registry.for_comments(account).comments_visible()
                 if visible is False:
                     raise RuntimeError(
-                        "Instagram has comments but returns none of them: the "
-                        "Meta app lacks access, so no comment DMs can be sent")
+                        "Instagram has comments but returns none of them, so "
+                        "no comment DMs can be sent; check the comments token")
                 print(f"  {row['handle']}: " + (
                     "can read comments" if visible
                     else "comments UNPROVEN, no recent post has any"))

@@ -53,6 +53,11 @@ KEEP_FOR = timedelta(days=90)
 # "Message text must be UTF-8 and be a 1000 bytes or less."
 MAX_MESSAGE_BYTES = 1000
 
+# The button template's own limits. 640 is Meta's; 20 is the button title limit
+# of Messenger, which Instagram's pages do not mention.
+MAX_BUTTON_MESSAGE_CHARS = 640
+MAX_BUTTON_CHARS = 20
+
 # Our own ceiling: a public reply is one short line.
 MAX_PUBLIC_REPLY_CHARS = 300
 
@@ -70,15 +75,22 @@ def check_config(config) -> str | None:
     """Why this comment_dm is unusable, or None if it is fine."""
     if not isinstance(config, dict):
         return "must be an object with keyword, message and link"
-    if set(config) != _FIELDS:
-        return f"needs exactly {sorted(_FIELDS)}, got {sorted(map(str, config))}"
+    if set(config) - {"button"} != _FIELDS:
+        return (f"needs {sorted(_FIELDS)} and optionally 'button', "
+                f"got {sorted(map(str, config))}")
     if not all(isinstance(value, str) for value in config.values()):
-        return "keyword, message and link must be strings"
+        return "keyword, message, link and button must be strings"
     if not _KEYWORD.fullmatch(config["keyword"]):
         return (f"keyword {config['keyword']!r} must be one uppercase word of "
                 "2 to 8 letters")
-    if "{link}" not in config["message"]:
-        return "message must contain {link}"
+    if "button" in config:
+        button = config["button"]
+        if not button.strip() or len(button) > MAX_BUTTON_CHARS:
+            return f"button {button!r} must be 1 to {MAX_BUTTON_CHARS} characters"
+        if not config["message"].strip():
+            return "message is empty"
+    elif "{link}" not in config["message"]:
+        return "message must contain {link}, or set a button"
     link = config["link"]
     try:
         parts = urlsplit(link)
@@ -91,6 +103,9 @@ def check_config(config) -> str | None:
     if size > MAX_MESSAGE_BYTES:
         return (f"message is {size} bytes with the link filled in, "
                 f"limit is {MAX_MESSAGE_BYTES}")
+    if "button" in config and len(_fill(config)) > MAX_BUTTON_MESSAGE_CHARS:
+        return (f"message is {len(_fill(config))} characters, limit with a "
+                f"button is {MAX_BUTTON_MESSAGE_CHARS}")
     return None
 
 
@@ -106,8 +121,15 @@ def check_public_replies(texts: list[str]) -> str | None:
     return None
 
 
-def render(config: dict) -> str:
+def _fill(config: dict) -> str:
     return config["message"].replace("{link}", config["link"])
+
+
+def render(config: dict) -> str:
+    """The DM as plain text. Always has the link, even when the message leaves
+    it to the button."""
+    text = _fill(config)
+    return text if "{link}" in config["message"] else f"{text}\n\n{config['link']}"
 
 
 def matches(text: str, keyword: str) -> bool:
@@ -339,7 +361,7 @@ def _send_one(conn, resolve, row, stats, max_attempts, now) -> None:
         return
 
     try:
-        message_id = publisher.private_reply(row["comment_id"], render(config))
+        message_id = _deliver(publisher, row["comment_id"], config)
     except RateLimitedError as exc:
         until = exc.retry_after or (now() + WAIT)
         _wait(conn, row, exc, until, stats)
@@ -379,6 +401,25 @@ def _send_one(conn, resolve, row, stats, max_attempts, now) -> None:
         _mark_sent(conn, row, message_id)
         stats.sent += 1
         _reply_publicly(conn, publisher, row, stats)
+
+
+def _deliver(publisher, comment_id: str, config: dict) -> str | None:
+    """Send the DM, with its button if it has one.
+
+    Meta documents buttons for DMs but not for replies to a comment, where they
+    work today (tested 2026-12-26). So a clean refusal falls back to plain
+    text. Anything else might have been delivered and is not tried twice here.
+    """
+    if config.get("button"):
+        try:
+            return publisher.private_reply(
+                comment_id, _fill(config), button=(config["button"], config["link"]))
+        except PublishError as exc:
+            if type(exc) is not PublishError or _already_replied(exc):
+                raise
+            log.warning("comment %s: button refused, sending text: %s",
+                        comment_id, exc)
+    return publisher.private_reply(comment_id, render(config))
 
 
 def _reply_publicly(conn, publisher, row, stats: SendStats) -> None:

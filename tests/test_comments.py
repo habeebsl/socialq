@@ -47,15 +47,20 @@ class FakeInstagram:
     def __call__(self, account):          # stands in for the registry
         return self
 
+    @property
+    def for_comments(self):
+        return self
+
     def comments(self, media_id):
         return [c for c in self.all if c.get("media", media_id) == media_id]
 
-    def private_reply(self, comment_id, text):
+    def private_reply(self, comment_id, text, button=None):
         if self.errors:
             error = self.errors.pop(0)
             if error:
                 raise error
-        self.sent.append((comment_id, text))
+        self.sent.append((comment_id, text, button) if button
+                         else (comment_id, text))
         return f"M-{comment_id}"
 
     def public_reply(self, comment_id, text):
@@ -121,6 +126,51 @@ def test_a_valid_config_passes():
 ])
 def test_an_invalid_config_is_refused(change):
     assert check_config({**DM, **change})
+
+
+BUTTON = {**DM, "message": "Your scan is ready", "button": "Get my free scan"}
+
+
+def test_a_button_config_needs_no_link_in_the_message():
+    assert check_config(BUTTON) is None
+    assert check_config({**BUTTON, "message": "Here: {link}"}) is None
+
+
+@pytest.mark.parametrize("change", [
+    {"button": ""}, {"button": " "}, {"button": "x" * 21}, {"button": None},
+    {"message": " "}, {"message": "x" * 641},
+])
+def test_an_invalid_button_config_is_refused(change):
+    assert check_config({**BUTTON, **change})
+
+
+def run_button(conn, *errors):
+    published(conn, dm=BUTTON)
+    ig = FakeInstagram(comment(), errors=errors)
+    poll(conn, ig, now=now)
+    return ig, send(conn, ig, now=now)
+
+
+def test_the_button_is_sent_with_the_link(conn):
+    ig, stats = run_button(conn)
+    assert ig.sent == [
+        ("C1", "Your scan is ready", ("Get my free scan", DM["link"]))]
+    assert stats.sent == 1
+
+
+def test_a_refused_button_goes_out_as_text_with_the_link(conn):
+    ig, stats = run_button(conn, PublishError("template not supported"))
+    assert ig.sent == [("C1", f"Your scan is ready\n\n{DM['link']}")]
+    assert stats.sent == 1 and rows(conn)["C1"]["attempts"] == 1
+
+
+@pytest.mark.parametrize("error", [
+    Retryable("timeout"), AuthError("expired"), RateLimitedError("slow down"),
+    PublishError("You have already replied to this comment"),
+])
+def test_only_a_clean_refusal_falls_back_to_text(conn, error):
+    ig, _ = run_button(conn, error)
+    assert ig.sent == []
 
 
 # -- ingestion -----------------------------------------------------------
@@ -417,6 +467,12 @@ def test_the_private_reply_goes_in_the_body_not_the_url():
     assert json.loads(seen[0].content) == {
         "recipient": {"comment_id": "C1"}, "message": {"text": "hello"}}
 
+    graph(handler).private_reply("C1", "hello", button=("Go", "https://x.dev"))
+    assert json.loads(seen[1].content)["message"] == {
+        "attachment": {"type": "template", "payload": {
+            "template_type": "button", "text": "hello", "buttons": [
+                {"type": "web_url", "url": "https://x.dev", "title": "Go"}]}}}
+
 
 @pytest.mark.parametrize("command", ["reconcile", "comments"])
 def test_a_command_sends_what_it_just_read(
@@ -515,3 +571,61 @@ def test_the_public_reply_request():
     assert seen[0].method == "POST"
     assert seen[0].url.path.endswith("/C1/replies")
     assert seen[0].url.params["message"] == "Sent! 📩"
+
+
+# -- the comments token --------------------------------------------------
+
+
+def credential(conn, account, publisher, ref):
+    row = conn.execute(
+        "INSERT INTO publisher_credentials (project_id, publisher, label,"
+        " api_key_ref, account_ids) VALUES ('deploysafe', %s, %s, %s, '{}')"
+        " RETURNING id", (publisher, ref, ref)).fetchone()
+    conn.execute(
+        "INSERT INTO publisher_account_ids (credential_id, account_id,"
+        " external_id) VALUES (%s, %s, '178')", (row["id"], account.id))
+
+
+class Secrets:
+    def get(self, ref):
+        return f"token-{ref}"
+
+
+def account_row(conn):
+    from socialq import repo
+
+    seed(conn)
+    return repo.load_account(
+        conn, conn.execute("SELECT id FROM accounts").fetchone()["id"])
+
+
+def test_comments_and_publishing_use_different_tokens_and_hosts(conn):
+    from socialq.registry import COMMENTS, Registry
+
+    account = account_row(conn)
+    credential(conn, account, COMMENTS, "C")
+    credential(conn, account, "instagram_graph", "P")
+    registry = Registry(conn, Secrets())
+    comments, publishing = registry.for_comments(account), registry(account)
+    assert comments.access_token == "token-C"
+    assert comments.base_url.startswith("https://graph.facebook.com/")
+    assert publishing.access_token == "token-P"
+    assert publishing.base_url.startswith("https://graph.instagram.com/")
+
+
+def test_no_comments_token_is_an_error_not_the_publishing_token(conn):
+    from socialq.registry import Registry, UnknownPublisher
+
+    account = account_row(conn)
+    credential(conn, account, "instagram_graph", "P")
+    with pytest.raises(UnknownPublisher, match="no comments token"):
+        Registry(conn, Secrets()).for_comments(account)
+
+
+def test_a_comments_token_alone_cannot_publish(conn):
+    from socialq.registry import COMMENTS, Registry, UnknownPublisher
+
+    account = account_row(conn)
+    credential(conn, account, COMMENTS, "C")
+    with pytest.raises(UnknownPublisher):
+        Registry(conn, Secrets())(account)

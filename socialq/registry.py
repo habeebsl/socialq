@@ -19,7 +19,7 @@ import psycopg
 from .credentials import CredentialPool
 from .models import Account
 from .publishers.base import Publisher
-from .publishers.instagram import InstagramGraph
+from .publishers.instagram import COMMENTS_HOST, InstagramGraph
 from .publishers.postpeer import PostPeerTikTok
 from .secrets import SecretStore
 
@@ -30,6 +30,12 @@ FORBIDDEN = {("x", "postpeer"), ("twitter", "postpeer")}
 # Publishers that can put a post in the creator's drafts. The Instagram Graph
 # API has no draft mode: a container is published or it is not.
 CAN_DRAFT = {"postpeer"}
+
+
+# The credential for reading and answering comments. Its own kind, not a second
+# instagram_graph one: that would make it a candidate for publishing, and the
+# daily token refresh would try to refresh a token it cannot.
+COMMENTS = "instagram_comments"
 
 
 class UnknownPublisher(LookupError):
@@ -88,6 +94,25 @@ class Registry:
         if not ig_user_id:
             raise UnknownPublisher(f"no instagram user id for account {account.name}")
         return InstagramGraph(token, str(ig_user_id))
+
+    def for_comments(self, account: Account) -> InstagramGraph:
+        """The client that reads and answers this account's comments.
+
+        Never falls back to the publishing token: that one sees no comments
+        and reports no error, so the DMs would silently not go out.
+        """
+        try:
+            credential = self._credential_row(account, COMMENTS)
+        except UnknownPublisher:
+            raise UnknownPublisher(
+                f"account {account.name!r} has no comments token; register one "
+                "with scripts/register_comments.py"
+            ) from None
+        ig_user_id = credential.get("resolved_id") or account.external_id
+        return InstagramGraph(
+            self.secrets.get(credential["api_key_ref"]), str(ig_user_id),
+            host=COMMENTS_HOST,
+        )
 
     def _postpeer(self, account: Account) -> PostPeerTikTok:
         # §8.2.1: selection happens here, before the worker writes the attempt

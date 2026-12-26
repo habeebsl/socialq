@@ -150,9 +150,15 @@ immediately.
 
 ```python
 sq.enqueue(..., comment_dm={"keyword": "RULES",
-                            "message": "Your free scan: {link}",
+                            "message": "Here's your free scan 👋",
+                            "button": "Get my free scan",
                             "link": "https://..."})
 ```
+
+`button` is optional: up to 20 characters, and it opens `link`. Without it,
+`message` must contain `{link}`. With it, `{link}` is optional; add it to show
+the address too, since Meta says buttons may be missing on the web version. If
+Instagram refuses a button, the DM goes out as text with the link.
 
 `reconcile` reads comments on Instagram posts for 30 days after publishing,
 then sends each matching person one DM; `worker` retries the ones that failed.
@@ -174,11 +180,22 @@ socialq public-reply --text "Sent!" "Check your DMs"  # on, rotating wordings
 socialq public-reply --off
 ```
 
-**Not usable yet (2026-12-26).** Instagram withholds every comment from the Meta
-app: an empty list, with no error, although `comments_count` is right.
-Publishing the app is the first thing to try and Meta blocks that on business
-verification. `socialq doctor` says when comments become readable. Until then
-leave `comment_dm` off posts. The Railway job is stopped;
+Comments use their own token, separate from publishing. The publishing token
+(`graph.instagram.com`) gets every comment as an empty list with no error, so an
+account without a comments token is reported, never tried with the other one.
+The token needs `instagram_basic`, `instagram_manage_comments` and
+`instagram_manage_messages`:
+
+```bash
+python scripts/register_comments.py --handle @deployedunsafe \
+  --token-ref IG_UNIFIED_TOKEN
+```
+
+The current token is set to never expire, so nothing refreshes it. Meta can still
+cancel it, for example after a password change; then rerun that command with a
+new one. `socialq doctor` reports when comments stop being readable.
+
+The Railway job is stopped (2026-12-26) until a real DM has been tested;
 `./scripts/deploy_railway.sh` starts it again.
 
 To stop that job, clear its cron schedule in the Railway dashboard. Removing the
@@ -210,6 +227,11 @@ evidence, not a randomised test.
    matters: a worker from before 0.3.0 does not know about experiments and
    would post a variant publicly, to followers.
 4. `socialq doctor` shows whether comments and insights can be read.
+
+## Releasing 0.4.0
+
+Register the comments token, deploy, **then** upgrade producers. Older code
+ignores `button`, so a message without `{link}` would go out with no link.
 
 ## Environment
 

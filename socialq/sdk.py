@@ -149,6 +149,9 @@ class Client:
             {"keyword": "RULES", "message": "Your scan: {link}",
              "link": "https://..."}
 
+        An optional `button` (a label, up to 20 characters) opens the link;
+        `{link}` in the message is then optional.
+
         Other platforms ignore it. It is configuration rather than content, so
         it is the one thing a re-enqueue updates, including back to None.
 
