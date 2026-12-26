@@ -181,6 +181,9 @@ verification. `socialq doctor` says when comments become readable. Until then
 leave `comment_dm` off posts. The Railway job is stopped;
 `./scripts/deploy_railway.sh` starts it again.
 
+To stop that job, clear its cron schedule in the Railway dashboard. Removing the
+deployment (`railway down`) is not enough: the next scheduled run brings it back.
+
 ## A/B tests
 
 ```python
