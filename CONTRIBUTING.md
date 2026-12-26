@@ -46,15 +46,16 @@ expiring token, R2 credentials that were never set.
 
 ### Appwrite (current)
 
-Free through the GitHub Student Pack, 1-minute cron, no card required.
+The current plan runs a job at most once an hour and refuses cron schedules.
 
 ```bash
 npm install -g appwrite-cli
 appwrite client --endpoint "$APPWRITE_ENDPOINT" \
   --project-id "$APPWRITE_PROJECT_ID" --key "$APPWRITE_API_KEY"
 
-./scripts/deploy_appwrite.sh          # all four functions
-./scripts/deploy_appwrite.sh worker   # just one
+./scripts/deploy_appwrite.sh --dry-run   # what settings would change
+./scripts/deploy_appwrite.sh             # all four functions
+./scripts/deploy_appwrite.sh worker      # just one
 ```
 
 Then prove it end to end from inside the runtime, where the environment differs
@@ -64,13 +65,9 @@ from a laptop:
 appwrite functions create-execution --function-id doctor --async false
 ```
 
-Schedules: `worker` every minute, `reconcile` every ten, `prune` daily at
-04:00 UTC, `doctor` manual.
-
-As of 2026-12-26 production does **not** use these: `schedule` is empty and
-Appwrite's `interval` runs `worker` and `reconcile` hourly and `prune` daily.
-The plan refuses cron schedules and any interval under 60 minutes, so
-`deploy_appwrite.sh`, which sets the schedules above, will fail on it.
+`worker` and `reconcile` run hourly, `prune` daily, `doctor` by hand. The
+intervals are in the `JOBS` list in `scripts/deploy_appwrite.sh`; on a plan that
+allows shorter ones, change them there.
 
 Two things that will bite:
 
