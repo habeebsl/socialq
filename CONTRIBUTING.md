@@ -165,6 +165,9 @@ to about ten minutes; if that stops, the hourly run still sends them. A re-enque
 Instagram only allows the DM within 7 days of the *comment*; the 30 days is how
 long new comments are looked for.
 
+After 90 days `prune` erases who wrote each comment and what it said, and keeps
+the rest for statistics.
+
 After a DM is sent, a project can also answer the comment publicly. One try per
 comment, never retried, and it takes effect without a deploy:
 

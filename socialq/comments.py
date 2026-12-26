@@ -45,7 +45,9 @@ STALE_AFTER = timedelta(minutes=15)
 # For failures that say nothing about this one comment.
 WAIT = timedelta(hours=1)
 
-# Comments are other people's words; they are not kept for ever.
+# Comments are other people's words, so they are not kept for ever. Must stay
+# longer than POLL_FOR: erasing a comment still being polled would record it,
+# and answer it, a second time.
 KEEP_FOR = timedelta(days=90)
 
 # "Message text must be UTF-8 and be a 1000 bytes or less."
@@ -489,9 +491,17 @@ def _expire(conn, now: datetime, stats: SendStats) -> None:
 
 
 def prune_comments(conn: psycopg.Connection, *, now=utcnow) -> int:
-    """Forget comments older than KEEP_FOR."""
-    removed = conn.execute(
-        "DELETE FROM comment_replies WHERE received_at < %s", (now() - KEEP_FOR,)
+    """Erase who wrote each old comment and what it said, keeping the row.
+
+    What is left (post, dates, matched, state) still answers how many people
+    commented and how many were sent a DM. The comment and message ids go too:
+    on Instagram they lead straight back to the person.
+    """
+    erased = conn.execute(
+        "UPDATE comment_replies SET text = '', commenter_id = 'erased:' || id,"
+        " comment_id = 'erased:' || id, message_id = NULL, last_error = NULL"
+        " WHERE received_at < %s AND comment_id NOT LIKE 'erased:%%'",
+        (now() - KEEP_FOR,),
     ).rowcount
     conn.commit()
-    return removed
+    return erased

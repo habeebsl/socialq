@@ -354,12 +354,22 @@ def test_removing_the_config_stops_dms_already_queued(conn):
     assert rows(conn)["C1"]["state"] == "skipped"
 
 
-def test_old_comments_are_forgotten(conn):
+def test_old_comments_lose_the_person_and_keep_the_stats(conn):
     published(conn)
-    poll(conn, FakeInstagram(comment()), now=now)
+    ig = FakeInstagram(comment("C1", "U1"), comment("C2", "U2", text="nice"))
+    poll(conn, ig, now=now)
+    send(conn, ig, now=now)
     conn.execute("UPDATE comment_replies SET received_at = %s", (NOW,))
     assert prune_comments(conn, now=lambda: NOW + timedelta(days=89)) == 0
-    assert prune_comments(conn, now=lambda: NOW + timedelta(days=91)) == 1
+    assert prune_comments(conn, now=lambda: NOW + timedelta(days=91)) == 2
+    kept = conn.execute("SELECT * FROM comment_replies ORDER BY id").fetchall()
+    assert [(r["matched"], r["state"]) for r in kept] == [
+        (True, "sent"), (False, "skipped")]
+    for row in kept:
+        assert not {"U1", "U2", "C1", "C2", "M-C1", "rules", "nice"} & {
+            str(value) for value in row.values()}
+    # A second run finds nothing left to erase.
+    assert prune_comments(conn, now=lambda: NOW + timedelta(days=92)) == 0
 
 
 # -- what Instagram actually receives ------------------------------------
